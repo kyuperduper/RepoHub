@@ -1,0 +1,29 @@
+{
+  "name": "RepoHub — 멀티 GitHub 대시보드",
+  "short_name": "RepoHub",
+  "description": "여러 GitHub 계정의 저장소·커밋·CI·이슈를 한 화면에서. 핀 고정·상태·메모는 Google Sheets에 동기화.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0a0d15",
+  "theme_color": "#0b0f19",
+  "lang": "ko",
+  "dir": "ltr",
+  "categories": ["developer", "productivity", "utilities"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "설정 · 계정 추가",
+      "short_name": "설정",
+      "url": "./index.html#settings",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}
