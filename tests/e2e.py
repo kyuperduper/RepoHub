@@ -454,6 +454,18 @@ def main() -> int:
             )
             mock_gist.seed([], gist_id="gistdecoy01", description="메모장", with_db=False,
                            extra_files={"todo.md": "- 장보기"})
+            # 공개(Public) RepoHub Gist는 노출 위험이 있어 쓰지 않아야 한다.
+            mock_gist.seed(
+                [{
+                    "repoKey": "gyudong-dev/repohub",
+                    "status": "todo",
+                    "pinned": False,
+                    "note": "공개 Gist 메모",
+                    "updatedAt": "2026-12-01T00:00:00.000Z",
+                }],
+                gist_id="gistpublic01",
+                public=True,
+            )
 
             gctx = new_context({"width": 1280, "height": 800})
             gp = gctx.new_page()
@@ -470,11 +482,12 @@ def main() -> int:
                 gp.wait_for_timeout(150)
             check(gp.evaluate("JSON.parse(localStorage.getItem('repohub.sheet.v1')).gistId") == "gistexisting01",
                   "기존 RepoHub Gist를 자동 탐색(새로 만들지 않음)")
-            check(len(mock_gist.GISTS) == 2, f"다른 Gist는 건드리지 않음 ({len(mock_gist.GISTS)}개 유지)")
+            check(len(mock_gist.GISTS) == 3, f"다른 Gist는 건드리지 않음 ({len(mock_gist.GISTS)}개 유지)")
             expect(gp.locator("#pinned-list .card")).to_have_count(1, timeout=6000)
             pinned_text = gp.locator("#pinned-list .card").inner_text()
             check("기존 Gist에서 온 메모" in pinned_text and "리뷰 필요" in pinned_text,
                   "기존 Gist 메모·상태를 로컬로 병합")
+            check("공개 Gist 메모" not in gp.locator("main").inner_text(), "공개 Gist의 메모는 가져오지 않음")
 
             # 수정 → PATCH로 Gist 갱신
             gp.locator('#pinned-list .card[data-key="gyudong-dev/lily-talkkee"]').click()
@@ -511,6 +524,40 @@ def main() -> int:
             check(gp.locator("#gist-form").is_hidden(), "설정: Sheets 모드로 전환")
             gp.click('[data-sync-mode="gist"]')
             expect(gp.locator("#gist-form")).to_be_visible()
+            gp.click("[data-close-settings]")
+
+            # 공개 Gist만 있을 때 → Secret Gist를 새로 만들고 경고
+            mock_gist.reset()
+            mock_gist.seed(
+                [{
+                    "repoKey": "gyudong-dev/repohub",
+                    "status": "todo",
+                    "pinned": False,
+                    "note": "공개 Gist 메모",
+                    "updatedAt": "2026-12-01T00:00:00.000Z",
+                }],
+                gist_id="gistpubliconly01",
+                public=True,
+            )
+            gp.evaluate("localStorage.removeItem('repohub.sheet.v1')")
+            gp.reload(wait_until="load")
+            expect(gp.locator("#repo-list .card, #pinned-list .card")).to_have_count(3, timeout=8000)
+            new_id = ""
+            for _ in range(30):
+                new_id = gp.evaluate("JSON.parse(localStorage.getItem('repohub.sheet.v1') || '{}').gistId || ''")
+                if new_id and new_id != "gistpubliconly01":
+                    break
+                gp.wait_for_timeout(150)
+            check(bool(new_id) and new_id != "gistpubliconly01" and len(mock_gist.GISTS) == 2,
+                  "공개 Gist는 건너뛰고 새 Secret Gist 생성")
+            check(mock_gist.GISTS.get(new_id, {}).get("public") is False, "새로 만든 Gist는 public=false")
+            warning = gp.evaluate("JSON.parse(localStorage.getItem('repohub.sheet.v1') || '{}').warning || ''")
+            check("공개 Gist" in warning and "건너뛰고" in warning, "공개 Gist 건너뜀 경고 저장")
+            gp.click("#btn-open-settings")
+            gp.wait_for_timeout(400)
+            check("비공개 Gist를 새로 만들었습니다" in gp.locator("#gist-state").inner_text(),
+                  "설정에 공개 Gist 경고 표시")
+            gp.screenshot(path=str(SHOTS / "desktop-settings-gist-public-warning.png"))
             gp.click("[data-close-settings]")
             gctx.close()
 

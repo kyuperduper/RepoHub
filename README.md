@@ -35,6 +35,7 @@
   - 없으면 `POST /gists` (`public: false`, 설명 `RepoHub Sync DB`)로 생성
   - 있으면 내용을 읽어 로컬 메모와 병합(최신 `updatedAt` 우선) 후 `PATCH /gists/{id}`
 - 여러 계정이면 **동기화 DB로 쓸 계정**을 고를 수 있습니다(기본 첫 번째 계정).
+- 공개(Public) Gist의 RepoHub DB는 메모가 노출될 수 있어 **건너뛰고 Secret Gist를 새로 만들어** 경고를 표시합니다.
 - 토큰에 `gist` 권한이 없어 403/404가 오면 끊기지 않고
   “**GitHub 토큰에 gist 권한을 추가하거나 Google 시트 모드를 사용하세요**”를 표시하고 로컬 저장 유지.
 - Gist 동기화에는 **classic 토큰의 `gist` 권한**이 필요합니다(fine-grained 토큰은 Gist API 미지원).

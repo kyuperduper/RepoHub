@@ -102,6 +102,7 @@ query($first: Int!, $cursor: String) {
       lastSyncAt: null,
       itemCount: 0,
       error: "",
+      warning: "",
     },
     repos: [],
     fetchedAt: null,
@@ -214,6 +215,7 @@ query($first: Int!, $cursor: String) {
       lastSyncAt: saved.lastSyncAt || null,
       itemCount: Number.isFinite(saved.itemCount) ? saved.itemCount : 0,
       error: "",
+      warning: "",
     };
   }
 
@@ -839,12 +841,21 @@ query($first: Int!, $cursor: String) {
   }
 
   function findRepoHubGist(gists) {
-    const withDb = gists.filter((gist) => gist && gist.files && gist.files[GIST_DB_FILE]);
+    // 공개 Gist에 메모를 올리면 노출되므로 비공개(Secret) Gist만 쓴다.
+    const withDb = gists.filter(
+      (gist) => gist && gist.files && gist.files[GIST_DB_FILE] && gist.public !== true
+    );
     if (!withDb.length) return null;
     const named = withDb.filter(
       (gist) => String(gist.description || "").trim() === GIST_DESCRIPTION
     );
     return named[0] || withDb[0];
+  }
+
+  function hasPublicRepoHubGist(gists) {
+    return gists.some(
+      (gist) => gist && gist.public === true && gist.files && gist.files[GIST_DB_FILE]
+    );
   }
 
   async function gistReadDb(token, gist) {
@@ -979,6 +990,7 @@ query($first: Int!, $cursor: String) {
     try {
       const gists = await gistListAll(account.token);
       const found = findRepoHubGist(gists);
+      const skippedPublic = hasPublicRepoHubGist(gists);
       const conn = state.sheet;
 
       if (!found) {
@@ -1000,6 +1012,9 @@ query($first: Int!, $cursor: String) {
         conn.lastSyncAt = new Date().toISOString();
         conn.itemCount = Object.keys(state.notes).length;
         conn.error = "";
+        conn.warning = skippedPublic
+          ? "공개 Gist에 있던 RepoHub DB는 건너뛰고 비공개 Gist를 새로 만들었습니다."
+          : "";
         persistSheet();
         clearDirtyFlags(snapshot);
         render();
@@ -1036,6 +1051,7 @@ query($first: Int!, $cursor: String) {
       conn.lastSyncAt = new Date().toISOString();
       conn.itemCount = localNotes.length;
       conn.error = "";
+      conn.warning = "";
       persistSheet();
       render();
       setFormStatus(
@@ -1794,6 +1810,7 @@ query($first: Int!, $cursor: String) {
       state.sheet.lastSyncAt = null;
       state.sheet.itemCount = 0;
       state.sheet.error = "";
+      state.sheet.warning = "";
       persistSheet();
     }
     persistAccounts();
@@ -1840,7 +1857,8 @@ query($first: Int!, $cursor: String) {
       ${link}
       <span class="ss-head" style="font-weight:600;font-size:.8rem;color:var(--text-faint)">
         ${account ? `${escapeHtml(account.alias)} (@${escapeHtml(account.login || "?")}) · ` : ""}연결 ${conn.connectedAt ? escapeHtml(timeAgo(conn.connectedAt)) : "—"} · 마지막 동기화 ${conn.lastSyncAt ? escapeHtml(timeAgo(conn.lastSyncAt)) : "—"}
-      </span>`;
+      </span>
+      ${conn.warning ? `<span class="ss-url" style="color:var(--warn)">⚠️ ${escapeHtml(conn.warning)}</span>` : ""}`;
   }
 
   function renderGistPanel() {
@@ -2091,6 +2109,7 @@ query($first: Int!, $cursor: String) {
     state.sheet.lastSyncAt = null;
     state.sheet.itemCount = 0;
     state.sheet.error = "";
+    state.sheet.warning = "";
     state.prefs.gistAuto = false;
     persistSheet();
     persistPrefs();
