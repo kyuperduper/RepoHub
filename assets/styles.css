@@ -1632,6 +1632,76 @@ h3 {
   border-color: color-mix(in srgb, var(--ok) 32%, var(--border));
   background: color-mix(in srgb, var(--ok) 7%, var(--surface));
 }
+.sheet-state.is-err {
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--border));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+}
+.sheet-state a.ss-url {
+  color: var(--accent-text);
+  text-decoration: none;
+}
+.sheet-state a.ss-url:hover {
+  text-decoration: underline;
+}
+
+/* Sync backend switch · Gist */
+.sync-mode-switch {
+  max-width: 100%;
+}
+.sync-mode-switch .seg {
+  white-space: nowrap;
+}
+.sync-view {
+  display: grid;
+  gap: 16px;
+}
+.sync-view[hidden] {
+  display: none;
+}
+.field select {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: 11px;
+  padding: 10px 12px;
+  font-size: 0.9rem;
+  color: var(--text);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.field select:focus {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  background: var(--surface);
+}
+.auto-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-dim);
+  line-height: 1.55;
+}
+.auto-check input {
+  margin-top: 2px;
+  flex: none;
+}
+#gist-form .form-actions .form-status {
+  flex-basis: 100%;
+}
+.sync-card-row strong a.link-btn {
+  font-weight: 700;
+}
+@media (max-width: 560px) {
+  .sync-mode-switch {
+    width: 100%;
+  }
+  .sync-mode-switch .seg {
+    flex: 1;
+    padding-inline: 8px;
+    font-size: 0.78rem;
+  }
+}
 .steps-title {
   margin-top: 2px;
 }

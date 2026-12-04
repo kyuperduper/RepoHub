@@ -1,7 +1,7 @@
 {
   "name": "RepoHub — 멀티 GitHub 대시보드",
   "short_name": "RepoHub",
-  "description": "여러 GitHub 계정의 저장소·커밋·CI·이슈를 한 화면에서. 핀 고정·상태·메모는 Google Sheets에 동기화.",
+  "description": "여러 GitHub 계정의 저장소·커밋·CI·이슈를 한 화면에서. 핀 고정·상태·메모는 GitHub 비공개 Gist 또는 Google Sheets에 동기화.",
   "id": "./",
   "start_url": "./",
   "scope": "./",

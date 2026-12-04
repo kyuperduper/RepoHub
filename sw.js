@@ -1,5 +1,5 @@
 /* RepoHub 서비스 워커 — 앱 셸 오프라인 캐시 (API 요청은 건드리지 않음) */
-const CACHE_NAME = "repohub-shell-v1.0.0";
+const CACHE_NAME = "repohub-shell-v1.1.0";
 const SHELL = [
   "./",
   "./index.html",

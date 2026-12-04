@@ -1,6 +1,6 @@
 /* =========================================================
    RepoHub — app.js
-   정적 PWA · GitHub GraphQL 멀티 계정 + Google Sheets(Apps Script) DB
+   정적 PWA · GitHub GraphQL 멀티 계정 + GitHub Gist(Secret) / Google Sheets DB
    ========================================================= */
 (() => {
   "use strict";
@@ -9,6 +9,11 @@
      Constants
      --------------------------------------------------------- */
   const GQL_ENDPOINT = "https://api.github.com/graphql";
+  const GIST_API_ROOT = "https://api.github.com";
+  const GIST_DB_FILE = "repohub-db.json";
+  const GIST_DESCRIPTION = "RepoHub Sync DB";
+  const GIST_SCOPE_HINT =
+    "GitHub 토큰에 gist 권한을 추가하거나 Google 시트 모드를 사용하세요.";
   const PAGE_SIZE = 100;
   const MAX_PAGES = 5; // 계정당 최대 500개 저장소
 
@@ -86,8 +91,18 @@ query($first: Int!, $cursor: String) {
   const state = {
     accounts: [],
     notes: {},
-    prefs: { theme: "auto", sort: "pushed", hideForks: false },
-    sheet: { url: "", connectedAt: null, lastSyncAt: null },
+    prefs: { theme: "auto", sort: "pushed", hideForks: false, gistAuto: true },
+    sheet: {
+      mode: "",
+      url: "",
+      gistId: "",
+      gistAccountId: "",
+      gistUrl: "",
+      connectedAt: null,
+      lastSyncAt: null,
+      itemCount: 0,
+      error: "",
+    },
     repos: [],
     fetchedAt: null,
     filter: "all",
@@ -99,6 +114,8 @@ query($first: Int!, $cursor: String) {
     pendingRefresh: false,
     editingAccountId: "",
     sheetBusy: false,
+    gistSyncing: false,
+    syncView: "",
   };
 
   /* ---------------------------------------------------------
@@ -179,24 +196,39 @@ query($first: Int!, $cursor: String) {
   /* ---------------------------------------------------------
      Persistence
      --------------------------------------------------------- */
+  function normalizeSyncState(raw) {
+    const saved = raw && typeof raw === "object" ? raw : {};
+    const url = typeof saved.url === "string" ? saved.url : "";
+    const mode = ["gist", "sheets"].includes(saved.mode)
+      ? saved.mode
+      : url
+        ? "sheets"
+        : "";
+    return {
+      mode,
+      url,
+      gistId: typeof saved.gistId === "string" ? saved.gistId : "",
+      gistAccountId: typeof saved.gistAccountId === "string" ? saved.gistAccountId : "",
+      gistUrl: typeof saved.gistUrl === "string" ? saved.gistUrl : "",
+      connectedAt: saved.connectedAt || null,
+      lastSyncAt: saved.lastSyncAt || null,
+      itemCount: Number.isFinite(saved.itemCount) ? saved.itemCount : 0,
+      error: "",
+    };
+  }
+
   function loadState() {
     const accounts = readJSON(LS.accounts, []);
     state.accounts = Array.isArray(accounts) ? accounts : [];
     const notes = readJSON(LS.notes, {});
     state.notes = notes && typeof notes === "object" ? notes : {};
-    const sheet = readJSON(LS.sheet, null);
-    if (sheet && typeof sheet === "object") {
-      state.sheet = {
-        url: typeof sheet.url === "string" ? sheet.url : "",
-        connectedAt: sheet.connectedAt || null,
-        lastSyncAt: sheet.lastSyncAt || null,
-      };
-    }
+    state.sheet = normalizeSyncState(readJSON(LS.sheet, null));
     const prefs = readJSON(LS.prefs, null);
     if (prefs && typeof prefs === "object") {
       state.prefs = { ...state.prefs, ...prefs };
     }
     if (!["auto", "light", "dark"].includes(state.prefs.theme)) state.prefs.theme = "auto";
+    if (typeof state.prefs.gistAuto !== "boolean") state.prefs.gistAuto = true;
     const cache = readJSON(LS.cache, null);
     if (cache && Array.isArray(cache.repos)) {
       state.repos = cache.repos;
@@ -567,14 +599,19 @@ query($first: Int!, $cursor: String) {
 
   let pushTimer = null;
   function schedulePush(delay = 700) {
-    if (!state.sheet.url) return;
+    if (!activeMode()) return;
     clearTimeout(pushTimer);
     pushTimer = setTimeout(() => { pushDirty({ quiet: true }); }, delay);
   }
 
   let pushing = false;
+  let gistBusy = false;
   async function pushDirty({ quiet = false } = {}) {
-    if (!state.sheet.url || pushing) return false;
+    if (activeMode() === "gist") {
+      await gistSync({ quiet });
+      return true;
+    }
+    if (activeMode() !== "sheets" || pushing) return false;
     const pending = Object.values(state.notes).filter((n) => n && n.dirty);
     if (!pending.length) return true;
 
@@ -632,6 +669,402 @@ query($first: Int!, $cursor: String) {
       if (!quiet) toast("시트에서 불러오지 못했습니다", "err");
       return 0;
     }
+  }
+
+  async function pushAllNotes({ quiet = false } = {}) {
+    if (!state.sheet.url || pushing) return false;
+    const items = localDbNotes();
+    if (!items.length) return true;
+    pushing = true;
+    renderSyncStatus();
+    try {
+      const snapshot = dirtySnapshot();
+      await sheetPost(state.sheet.url, { op: "upsertMany", items });
+      clearDirtyFlags(snapshot);
+      state.sheet.lastSyncAt = new Date().toISOString();
+      state.sheet.itemCount = items.length;
+      persistSheet();
+      if (!quiet) toast("Google 시트에 저장했습니다", "ok", 1600);
+      return true;
+    } catch (err) {
+      console.warn("시트 전체 저장 실패", err);
+      setSyncStatusText(`시트 저장 실패 — 로컬에 보관 중 (${err.message || "오류"})`, "error");
+      return false;
+    } finally {
+      pushing = false;
+      renderSyncStatus();
+      renderSheetPanel();
+    }
+  }
+
+  /* ---------------------------------------------------------
+     GitHub Gist DB (Secret Gist · 자동 탐색/생성/병합)
+     --------------------------------------------------------- */
+  function activeMode() {
+    if (state.sheet.mode === "sheets" && state.sheet.url) return "sheets";
+    if (state.sheet.mode === "gist" && state.sheet.gistId) return "gist";
+    return "";
+  }
+
+  function pickGistAccount(preferredId) {
+    const wanted = preferredId || state.sheet.gistAccountId;
+    if (wanted) {
+      const hit = state.accounts.find((a) => a.id === wanted && a.token);
+      if (hit) return hit;
+    }
+    return state.accounts.find((a) => a.token) || null;
+  }
+
+  function localDbNotes() {
+    return Object.values(state.notes)
+      .filter((n) => n && n.key)
+      .map((n) => ({
+        repoKey: n.key,
+        status: n.status || "",
+        pinned: Boolean(n.pinned),
+        note: n.note || "",
+        updatedAt: n.updatedAt || new Date().toISOString(),
+      }))
+      .sort((a, b) => (a.repoKey < b.repoKey ? -1 : a.repoKey > b.repoKey ? 1 : 0));
+  }
+
+  function buildDbContent() {
+    return JSON.stringify(
+      {
+        app: "RepoHub",
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        notes: localDbNotes(),
+      },
+      null,
+      2
+    );
+  }
+
+  function notesSignature(notes) {
+    const rows = notes
+      .map((n) => [
+        String(n.repoKey || "").toLowerCase(),
+        n.status || "",
+        Boolean(n.pinned),
+        n.note || "",
+        n.updatedAt || "",
+      ])
+      .filter((row) => row[0])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return JSON.stringify(rows);
+  }
+
+  function clearDirtyFlags(snapshot = null) {
+    let touched = false;
+    for (const [key, note] of Object.entries(state.notes)) {
+      if (!note || !note.dirty) continue;
+      // 전송 중에 새로 고친 메모는 dirty로 남긴다.
+      if (snapshot && snapshot[key] !== note.updatedAt) continue;
+      note.dirty = false;
+      touched = true;
+    }
+    if (touched) persistNotes();
+  }
+
+  function dirtySnapshot() {
+    const map = {};
+    for (const [key, note] of Object.entries(state.notes)) {
+      if (note) map[key] = note.updatedAt;
+    }
+    return map;
+  }
+
+  function gistErrorMessage(err) {
+    return (err && err.message) || "GitHub Gist 동기화에 실패했습니다.";
+  }
+
+  async function ghGistFetch(token, path, { method = "GET", body = null, ms = 20000 } = {}) {
+    let res;
+    try {
+      res = await fetchWithTimeout(
+        `${GIST_API_ROOT}${path}`,
+        {
+          method,
+          headers: {
+            Authorization: `bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            ...(body ? { "Content-Type": "application/json" } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        },
+        ms
+      );
+    } catch {
+      throw new Error("GitHub Gist API에 연결하지 못했습니다. 네트워크를 확인하세요.");
+    }
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const json = await res.json();
+        if (json && json.message) detail = json.message;
+      } catch { /* noop */ }
+      if (res.status === 401) {
+        throw new Error("토큰이 유효하지 않습니다 (401). 설정에서 토큰을 다시 확인하세요.");
+      }
+      if (res.status === 403) {
+        throw new Error(`토큰에 gist 권한이 없습니다(403). ${GIST_SCOPE_HINT}`);
+      }
+      if (res.status === 404) {
+        throw new Error(
+          `Gist를 찾을 수 없습니다(404). 토큰에 gist 권한이 없거나 Gist가 삭제되었습니다. ${GIST_SCOPE_HINT}`
+        );
+      }
+      throw new Error(`Gist API 오류 ${res.status}${detail ? ` — ${detail}` : ""}`);
+    }
+    if (res.status === 204) return null;
+    try {
+      return await res.json();
+    } catch {
+      throw new Error("Gist 응답을 해석하지 못했습니다.");
+    }
+  }
+
+  async function gistListAll(token) {
+    const all = [];
+    for (let page = 1; page <= 3; page += 1) {
+      const batch = await ghGistFetch(token, `/gists?per_page=100&page=${page}`);
+      if (!Array.isArray(batch) || !batch.length) break;
+      all.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return all;
+  }
+
+  function findRepoHubGist(gists) {
+    const withDb = gists.filter((gist) => gist && gist.files && gist.files[GIST_DB_FILE]);
+    if (!withDb.length) return null;
+    const named = withDb.filter(
+      (gist) => String(gist.description || "").trim() === GIST_DESCRIPTION
+    );
+    return named[0] || withDb[0];
+  }
+
+  async function gistReadDb(token, gist) {
+    const file = gist && gist.files ? gist.files[GIST_DB_FILE] : null;
+    if (!file) return { notes: [], updatedAt: null };
+    let text = typeof file.content === "string" ? file.content : "";
+    if (!text && file.truncated && file.raw_url) {
+      const res = await fetchWithTimeout(file.raw_url, {
+        headers: { Authorization: `bearer ${token}`, Accept: "application/vnd.github.raw+json" },
+      });
+      if (res.ok) text = await res.text();
+    }
+    if (!text) return { notes: [], updatedAt: null };
+    let db;
+    try {
+      db = JSON.parse(text);
+    } catch {
+      throw new Error(`Gist의 ${GIST_DB_FILE} 파일 형식이 올바르지 않습니다.`);
+    }
+    const notes = Array.isArray(db && db.notes) ? db.notes : Array.isArray(db) ? db : [];
+    return { notes, updatedAt: db && db.updatedAt ? db.updatedAt : null };
+  }
+
+  function setGistStateBox(html, className) {
+    const box = $("#gist-state");
+    if (!box) return;
+    box.className = className;
+    box.innerHTML = html;
+  }
+
+  function handleGistError(err) {
+    const message = gistErrorMessage(err);
+    state.sheet.error = message;
+    persistSheet();
+    setSyncStatusText(`Gist 동기화 보류 — ${message}`, "error");
+    setFormStatus("#gist-form-status", message, "err");
+    if (activeMode() === "gist") setGistStateBox(activeGistStateHtml(), "sheet-state is-on");
+    else
+      setGistStateBox(
+        `<span class="ss-head"><span aria-hidden="true">⚠️</span> Gist 자동 동기화를 시작하지 못했습니다</span>
+         <span class="ss-url">${escapeHtml(message)}</span>`,
+        "sheet-state is-err"
+      );
+  }
+
+  async function gistSync({ quiet = false, force = false } = {}) {
+    const conn = state.sheet;
+    if (conn.mode !== "gist" || !conn.gistId) return { merged: 0, pushed: false };
+    if (gistBusy) return { merged: 0, pushed: false, busy: true };
+    const account = pickGistAccount(conn.gistAccountId);
+    if (!account) {
+      handleGistError(new Error("동기화에 사용할 GitHub 계정이 없습니다. 설정 → GitHub 계정에서 추가하세요."));
+      return { merged: 0, pushed: false };
+    }
+
+    gistBusy = true;
+    state.gistSyncing = true;
+    renderSyncStatus();
+    try {
+      const gist = await ghGistFetch(account.token, `/gists/${encodeURIComponent(conn.gistId)}`);
+      const remote = await gistReadDb(account.token, gist);
+      const remoteNorm = remote.notes.map(normalizeRemoteNote).filter((n) => n.key);
+      const merged = mergeRemoteNotes(remote.notes);
+      const localNotes = localDbNotes();
+      const changed = force || notesSignature(remoteNorm) !== notesSignature(localNotes);
+      let pushed = false;
+      if (changed) {
+        const snapshot = dirtySnapshot();
+        const content = buildDbContent();
+        const updated = await ghGistFetch(account.token, `/gists/${encodeURIComponent(conn.gistId)}`, {
+          method: "PATCH",
+          body: { files: { [GIST_DB_FILE]: { content } } },
+        });
+        if (updated && updated.html_url) conn.gistUrl = updated.html_url;
+        clearDirtyFlags(snapshot);
+        pushed = true;
+      }
+      conn.lastSyncAt = new Date().toISOString();
+      conn.itemCount = localNotes.length;
+      conn.gistAccountId = account.id;
+      conn.error = "";
+      persistSheet();
+      renderList();
+      renderSyncStatus();
+      renderGistPanel();
+      updateDetailSaveState();
+      if (!quiet) {
+        toast(
+          pushed
+            ? merged
+              ? `Gist 동기화 — ${merged}개 병합 · 저장 완료`
+              : "GitHub Gist에 저장했습니다"
+            : "Gist가 최신 상태입니다",
+          "ok",
+          1800
+        );
+        setFormStatus(
+          "#gist-form-status",
+          pushed ? "Gist에 저장했습니다." : "Gist와 같은 상태입니다.",
+          "ok"
+        );
+      }
+      return { merged, pushed };
+    } catch (err) {
+      handleGistError(err);
+      if (!quiet) toast(`Gist 동기화 실패 — ${gistErrorMessage(err)}`, "err", 3600);
+      return { merged: 0, pushed: false, error: err };
+    } finally {
+      gistBusy = false;
+      state.gistSyncing = false;
+      renderSyncStatus();
+      renderGistPanel();
+      updateDetailSaveState();
+    }
+  }
+
+  async function gistConnect({ auto = false, accountId = "" } = {}) {
+    const account = pickGistAccount(accountId || state.sheet.gistAccountId);
+    if (!account) {
+      setFormStatus("#gist-form-status", "GitHub 계정을 먼저 추가하세요.", "err");
+      return false;
+    }
+    if (gistBusy) return false;
+
+    const btn = $("#gist-connect");
+    if (btn) btn.disabled = true;
+    gistBusy = true;
+    state.gistSyncing = true;
+    if (!auto) setFormStatus("#gist-form-status", "GitHub Gist를 찾는 중…", "busy");
+    renderSyncStatus();
+
+    try {
+      const gists = await gistListAll(account.token);
+      const found = findRepoHubGist(gists);
+      const conn = state.sheet;
+
+      if (!found) {
+        const snapshot = dirtySnapshot();
+        const content = buildDbContent();
+        const created = await ghGistFetch(account.token, "/gists", {
+          method: "POST",
+          body: {
+            description: GIST_DESCRIPTION,
+            public: false,
+            files: { [GIST_DB_FILE]: { content } },
+          },
+        });
+        conn.mode = "gist";
+        conn.gistId = created && created.id ? created.id : "";
+        conn.gistUrl = created && created.html_url ? created.html_url : "";
+        conn.gistAccountId = account.id;
+        conn.connectedAt = conn.connectedAt || new Date().toISOString();
+        conn.lastSyncAt = new Date().toISOString();
+        conn.itemCount = Object.keys(state.notes).length;
+        conn.error = "";
+        persistSheet();
+        clearDirtyFlags(snapshot);
+        render();
+        setFormStatus(
+          "#gist-form-status",
+          `새 비공개 Gist를 만들었습니다 — ${GIST_DB_FILE} · 메모 ${conn.itemCount}개`,
+          "ok"
+        );
+        toast(auto ? "GitHub Gist 자동 동기화를 시작했습니다" : "GitHub Gist에 연결했습니다", "ok");
+        return true;
+      }
+
+      const remote = await gistReadDb(account.token, found);
+      const remoteNorm = remote.notes.map(normalizeRemoteNote).filter((n) => n.key);
+      const merged = mergeRemoteNotes(remote.notes);
+      const localNotes = localDbNotes();
+      let pushed = false;
+      if (notesSignature(remoteNorm) !== notesSignature(localNotes)) {
+        const snapshot = dirtySnapshot();
+        const content = buildDbContent();
+        const updated = await ghGistFetch(account.token, `/gists/${encodeURIComponent(found.id)}`, {
+          method: "PATCH",
+          body: { files: { [GIST_DB_FILE]: { content } } },
+        });
+        if (updated && updated.html_url) conn.gistUrl = updated.html_url;
+        clearDirtyFlags(snapshot);
+        pushed = true;
+      }
+      conn.mode = "gist";
+      conn.gistId = found.id;
+      conn.gistUrl = (found && found.html_url) || conn.gistUrl;
+      conn.gistAccountId = account.id;
+      conn.connectedAt = conn.connectedAt || new Date().toISOString();
+      conn.lastSyncAt = new Date().toISOString();
+      conn.itemCount = localNotes.length;
+      conn.error = "";
+      persistSheet();
+      render();
+      setFormStatus(
+        "#gist-form-status",
+        `기존 비공개 Gist에 연결했습니다 — Gist에서 ${merged}개 병합${pushed ? " · 로컬 항목 저장" : ""}`,
+        "ok"
+      );
+      toast(auto ? "GitHub Gist 자동 동기화를 시작했습니다" : "기존 Gist를 찾아 연결했습니다", "ok");
+      return true;
+    } catch (err) {
+      handleGistError(err);
+      return false;
+    } finally {
+      gistBusy = false;
+      state.gistSyncing = false;
+      renderSyncStatus();
+      renderGistPanel();
+      updateDetailSaveState();
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function maybeAutoGist() {
+    if (state.prefs.gistAuto === false) return false;
+    if (state.sheet.mode === "sheets" && state.sheet.url) return false;
+    if (state.sheet.mode === "gist" && state.sheet.gistId) return false;
+    if (!state.accounts.some((a) => a.token)) return false;
+    if (gistBusy) return false;
+    return gistConnect({ auto: true });
   }
 
   /* ---------------------------------------------------------
@@ -938,22 +1371,51 @@ query($first: Int!, $cursor: String) {
       setSyncStatusText("GitHub에서 불러오는 중…", "busy");
       return;
     }
+    if (gistBusy || state.gistSyncing) {
+      setSyncStatusText("GitHub Gist에 동기화하는 중…", "busy");
+      return;
+    }
     if (pushing) {
       setSyncStatusText("시트에 저장하는 중…", "busy");
       return;
     }
-    if (state.sheet.url) {
+    const mode = activeMode();
+    const dirtyCount = Object.values(state.notes).filter((n) => n && n.dirty).length;
+    const quick = $("#btn-quick-gist");
+    const quickSep = $("[data-quick-gist-sep]");
+    const canQuick = Boolean(state.accounts.length) && mode === "";
+    if (quick) quick.hidden = !canQuick;
+    if (quickSep) quickSep.hidden = !canQuick;
+
+    if (state.sheet.error) {
+      setSyncStatusText(state.sheet.error, "error");
+      return;
+    }
+    if (mode === "gist") {
       const at = state.sheet.lastSyncAt ? `${timeAgo(state.sheet.lastSyncAt)} 동기화` : "연결됨";
-      const dirtyCount = Object.values(state.notes).filter((n) => n && n.dirty).length;
+      setSyncStatusText(
+        dirtyCount ? `GitHub Gist · ${at} · 미전송 ${dirtyCount}건` : `GitHub Gist · ${at}`,
+        dirtyCount ? "busy" : "ok"
+      );
+      return;
+    }
+    if (mode === "sheets") {
+      const at = state.sheet.lastSyncAt ? `${timeAgo(state.sheet.lastSyncAt)} 동기화` : "연결됨";
       setSyncStatusText(
         dirtyCount ? `시트 · ${at} · 미전송 ${dirtyCount}건` : `Google 시트 · ${at}`,
         dirtyCount ? "busy" : "ok"
       );
-    } else {
+      return;
+    }
+    if (state.accounts.length) {
       setSyncStatusText(
-        state.accounts.length ? "로컬 저장 중 · 시트 DB 미연결" : "시트 DB 미연결",
+        state.prefs.gistAuto !== false
+          ? "로컬 저장 중 · GitHub Gist 자동 동기화 대기"
+          : "로컬 저장 중 · Gist·시트 동기화 미연결",
         ""
       );
+    } else {
+      setSyncStatusText("로컬 저장 중 · 동기화 DB 미연결", "");
     }
   }
 
@@ -970,7 +1432,7 @@ query($first: Int!, $cursor: String) {
     renderLoading();
     const selected = $("#sort");
     if (selected) selected.value = state.prefs.sort;
-    renderSheetPanel();
+    renderSyncPanel();
     renderAccountList();
     renderThemeButtons();
   }
@@ -1005,10 +1467,12 @@ query($first: Int!, $cursor: String) {
   }
 
   function detailSaveLabel(note) {
-    if (!state.sheet.url) return { text: "이 브라우저에만 저장됨", state: "local" };
+    const mode = activeMode();
+    if (!mode) return { text: "이 브라우저에만 저장됨", state: "local" };
+    const where = mode === "gist" ? "Gist" : "시트";
     if (!hasNoteData(note)) return { text: "메모 없음", state: "" };
-    if (note.dirty) return { text: "시트 전송 대기 중…", state: "pending" };
-    return { text: `시트에 저장됨 · ${timeAgo(note.updatedAt)}`, state: "saved" };
+    if (note.dirty) return { text: `${where} 전송 대기 중…`, state: "pending" };
+    return { text: `${where}에 저장됨 · ${timeAgo(note.updatedAt)}`, state: "saved" };
   }
 
   function renderDetail(repo) {
@@ -1286,6 +1750,9 @@ query($first: Int!, $cursor: String) {
       setFormStatus("#account-form-status", successMessage, "ok");
       render();
       refreshAll();
+      // 토큰만 있으면 Gist 자동 동기화를 이어간다.
+      if (activeMode() === "gist") gistSync({ quiet: true });
+      else maybeAutoGist();
     } catch (err) {
       setFormStatus("#account-form-status", err.message || "연결하지 못했습니다.", "err");
     } finally {
@@ -1317,6 +1784,18 @@ query($first: Int!, $cursor: String) {
     }
     state.accounts = state.accounts.filter((a) => a.id !== id);
     state.repos = state.repos.filter((r) => r.accountId !== id);
+    if (state.sheet.gistAccountId === id) {
+      // 동기화 DB 계정을 지우면 Gist 연결도 끊고 로컬 보관으로 돌아간다.
+      state.sheet.mode = "";
+      state.sheet.gistId = "";
+      state.sheet.gistUrl = "";
+      state.sheet.gistAccountId = "";
+      state.sheet.connectedAt = null;
+      state.sheet.lastSyncAt = null;
+      state.sheet.itemCount = 0;
+      state.sheet.error = "";
+      persistSheet();
+    }
     persistAccounts();
     persistCache();
     if (state.filter === id) state.filter = "all";
@@ -1325,19 +1804,118 @@ query($first: Int!, $cursor: String) {
   }
 
   /* ---------------------------------------------------------
-     Settings — sheet panel
+     Settings — sync panel (Gist / Sheets)
      --------------------------------------------------------- */
+  function currentSyncView() {
+    if (state.syncView === "gist" || state.syncView === "sheets") return state.syncView;
+    return state.sheet.mode === "sheets" ? "sheets" : "gist";
+  }
+
+  function renderSyncView() {
+    const view = currentSyncView();
+    $$("[data-sync-mode]").forEach((btn) => {
+      const on = btn.dataset.syncMode === view;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-checked", String(on));
+    });
+    $$("[data-sync-view]").forEach((el) => {
+      el.hidden = el.dataset.syncView !== view;
+    });
+  }
+
+  function renderSyncPanel() {
+    renderSyncView();
+    renderGistPanel();
+    renderSheetPanel();
+  }
+
+  function activeGistStateHtml() {
+    const conn = state.sheet;
+    const account = pickGistAccount(conn.gistAccountId);
+    const link = conn.gistUrl
+      ? `<a class="ss-url" href="${escapeHtml(conn.gistUrl)}" target="_blank" rel="noopener">${escapeHtml(conn.gistUrl)}</a>`
+      : `<span class="ss-url">Gist ID ${escapeHtml(conn.gistId)}</span>`;
+    return `
+      <span class="ss-head"><span aria-hidden="true">✅</span> GitHub 비공개 Gist에 연결됨</span>
+      ${link}
+      <span class="ss-head" style="font-weight:600;font-size:.8rem;color:var(--text-faint)">
+        ${account ? `${escapeHtml(account.alias)} (@${escapeHtml(account.login || "?")}) · ` : ""}연결 ${conn.connectedAt ? escapeHtml(timeAgo(conn.connectedAt)) : "—"} · 마지막 동기화 ${conn.lastSyncAt ? escapeHtml(timeAgo(conn.lastSyncAt)) : "—"}
+      </span>`;
+  }
+
+  function renderGistPanel() {
+    const stateBox = $("#gist-state");
+    if (!stateBox) return;
+
+    if (activeMode() === "gist") {
+      stateBox.className = "sheet-state is-on";
+      stateBox.innerHTML = activeGistStateHtml();
+    } else if (state.sheet.error) {
+      stateBox.className = "sheet-state is-err";
+      stateBox.innerHTML = `<span class="ss-head"><span aria-hidden="true">⚠️</span> Gist 자동 동기화를 시작하지 못했습니다</span>
+        <span class="ss-url">${escapeHtml(state.sheet.error)}</span>`;
+    } else {
+      stateBox.className = "sheet-state";
+      stateBox.innerHTML = `<span class="ss-head"><span aria-hidden="true">🔒</span> 아직 연결하지 않았습니다</span>
+        <span class="ss-url">GitHub 토큰만 있으면 비공개 Gist를 자동으로 찾거나 만들어 동기화합니다. 아래에서 계정을 고르고 “Gist 자동 연결”을 누르면 끝입니다.</span>`;
+    }
+
+    const select = $("#gist-account");
+    if (select) {
+      const current = select.value || state.sheet.gistAccountId || (state.accounts[0] ? state.accounts[0].id : "");
+      if (!state.accounts.length) {
+        select.innerHTML = `<option value="">GitHub 계정을 먼저 추가하세요</option>`;
+        select.disabled = true;
+      } else {
+        select.innerHTML = state.accounts
+          .map(
+            (a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.alias)} · @${escapeHtml(a.login || "확인 안 됨")}${a.token ? "" : " (토큰 없음)"}</option>`
+          )
+          .join("");
+        select.disabled = false;
+        if (state.accounts.some((a) => a.id === current)) select.value = current;
+      }
+    }
+
+    const connectBtn = $("#gist-connect");
+    if (connectBtn) {
+      connectBtn.textContent = activeMode() === "gist" ? "Gist 다시 확인" : "Gist 자동 연결";
+      connectBtn.disabled = !state.accounts.some((a) => a.token);
+    }
+    const disconnectBtn = $("#gist-disconnect");
+    if (disconnectBtn) disconnectBtn.hidden = activeMode() !== "gist";
+    const auto = $("#gist-auto");
+    if (auto) auto.checked = state.prefs.gistAuto !== false;
+
+    const last = $("#gist-last-sync");
+    if (last) last.textContent = state.sheet.lastSyncAt ? timeAgo(state.sheet.lastSyncAt) : "—";
+    const count = $("#gist-item-count");
+    if (count) {
+      const total = Object.keys(state.notes).length;
+      const dirtyCount = Object.values(state.notes).filter((n) => n && n.dirty).length;
+      count.textContent = total ? `${total}개${dirtyCount ? ` (미전송 ${dirtyCount})` : ""}` : "0개";
+    }
+    const link = $("#gist-link");
+    if (link) {
+      link.innerHTML = state.sheet.gistUrl
+        ? `<a class="link-btn" href="${escapeHtml(state.sheet.gistUrl)}" target="_blank" rel="noopener">Gist 열기 ↗</a>`
+        : "—";
+    }
+  }
+
   function renderSheetPanel() {
     const stateBox = $("#sheet-state");
     if (!stateBox) return;
+    const active = activeMode() === "sheets";
     if (state.sheet.url) {
-      stateBox.className = "sheet-state is-on";
+      stateBox.className = active ? "sheet-state is-on" : "sheet-state";
       stateBox.innerHTML = `
-        <span class="ss-head"><span aria-hidden="true">✅</span> Google 시트에 연결됨</span>
+        <span class="ss-head"><span aria-hidden="true">${active ? "✅" : "🗃️"}</span> ${active ? "Google 시트에 연결됨" : "Google 시트가 저장되어 있습니다"}</span>
         <span class="ss-url">${escapeHtml(state.sheet.url)}</span>
         <span class="ss-head" style="font-weight:600;font-size:.8rem;color:var(--text-faint)">
           연결 ${state.sheet.connectedAt ? escapeHtml(timeAgo(state.sheet.connectedAt)) : "—"} · 마지막 동기화 ${state.sheet.lastSyncAt ? escapeHtml(timeAgo(state.sheet.lastSyncAt)) : "—"}
-        </span>`;
+        </span>
+        ${active ? "" : `<span class="ss-url">지금은 GitHub Gist 모드를 쓰고 있습니다. 이 시트를 쓰려면 아래 “저장하고 동기화”를 다시 누르세요.</span>`}`;
       const urlField = $("#sheet-url");
       if (document.activeElement !== urlField) urlField.value = state.sheet.url;
       $("#sheet-disconnect").hidden = false;
@@ -1405,12 +1983,15 @@ query($first: Int!, $cursor: String) {
       await sheetPing(url);
       const wasConnected = Boolean(state.sheet.url);
       state.sheet.url = url;
+      state.sheet.mode = "sheets";
+      state.sheet.error = "";
       state.sheet.connectedAt = wasConnected ? state.sheet.connectedAt : new Date().toISOString();
       state.sheet.lastSyncAt = new Date().toISOString();
       persistSheet();
       const merged = await pullFromSheet({ quiet: true });
       // 로컬에만 있던(또는 더 최신인) 메모를 시트로 올린다.
-      const pushed = await pushDirty({ quiet: true });
+      const pushed = await pushAllNotes({ quiet: true });
+      state.syncView = "sheets";
       render();
       setFormStatus(
         "#sheet-form-status",
@@ -1427,9 +2008,14 @@ query($first: Int!, $cursor: String) {
 
   function handleSheetDisconnect() {
     if (!confirm("Google 시트 연결을 해제할까요?\n메모는 이 브라우저에 남고, 시트의 내용은 그대로 유지됩니다.")) return;
-    state.sheet = { url: "", connectedAt: null, lastSyncAt: null };
+    state.sheet.mode = "";
+    state.sheet.url = "";
+    state.sheet.connectedAt = null;
+    state.sheet.lastSyncAt = null;
+    state.sheet.itemCount = 0;
+    state.sheet.error = "";
     persistSheet();
-    $("#sheet-url").value = "";
+    if ($("#sheet-url")) $("#sheet-url").value = "";
     setFormStatus("#sheet-form-status", "연결을 해제했습니다. 이제 로컬에만 저장됩니다.", "");
     render();
   }
@@ -1437,6 +2023,14 @@ query($first: Int!, $cursor: String) {
   async function syncNow() {
     if (!state.sheet.url) {
       setFormStatus("#sheet-form-status", "먼저 시트를 연결하세요.", "err");
+      return;
+    }
+    if (activeMode() !== "sheets") {
+      setFormStatus(
+        "#sheet-form-status",
+        "지금은 GitHub Gist 모드입니다. 시트 모드를 쓰려면 “저장하고 동기화”를 누르세요.",
+        "err"
+      );
       return;
     }
     const btn = $("#btn-sync-now");
@@ -1457,6 +2051,84 @@ query($first: Int!, $cursor: String) {
   }
 
   /* ---------------------------------------------------------
+     Settings — Gist handlers
+     --------------------------------------------------------- */
+  async function handleGistConnect() {
+    state.sheet.error = "";
+    state.prefs.gistAuto = true;
+    persistPrefs();
+    state.syncView = "gist";
+    const select = $("#gist-account");
+    const accountId = select ? select.value : "";
+    renderSyncPanel();
+    await gistConnect({ accountId });
+  }
+
+  async function handleGistSyncNow() {
+    if (activeMode() !== "gist") {
+      await handleGistConnect();
+      return;
+    }
+    const btn = $("#gist-sync-now");
+    if (btn) btn.disabled = true;
+    await gistSync({ quiet: false });
+    if (btn) btn.disabled = false;
+  }
+
+  function handleGistDisconnect() {
+    if (
+      !confirm(
+        "GitHub Gist 동기화 연결을 해제할까요?\n메모는 이 브라우저에 남고, Gist는 GitHub 계정에 그대로 남습니다."
+      )
+    ) {
+      return;
+    }
+    state.sheet.mode = "";
+    state.sheet.gistId = "";
+    state.sheet.gistUrl = "";
+    state.sheet.gistAccountId = "";
+    state.sheet.connectedAt = null;
+    state.sheet.lastSyncAt = null;
+    state.sheet.itemCount = 0;
+    state.sheet.error = "";
+    state.prefs.gistAuto = false;
+    persistSheet();
+    persistPrefs();
+    setFormStatus("#gist-form-status", "연결을 해제했습니다. 이제 로컬에만 저장됩니다.", "");
+    render();
+  }
+
+  async function handleGistAccountChange() {
+    const select = $("#gist-account");
+    if (!select) return;
+    const nextId = select.value;
+    if (activeMode() === "gist" && nextId !== state.sheet.gistAccountId) {
+      const account = state.accounts.find((a) => a.id === nextId);
+      const ok = confirm(
+        `“${account ? account.alias : nextId}” 계정의 비공개 Gist로 동기화를 옮길까요?\n그 계정에 RepoHub Gist가 없으면 새로 만듭니다. 메모는 두 Gist 사이에서 최신 우선으로 병합됩니다.`
+      );
+      if (!ok) {
+        if (select) select.value = state.sheet.gistAccountId;
+        return;
+      }
+    }
+    state.sheet.gistAccountId = nextId;
+    persistSheet();
+    if (activeMode() === "gist") {
+      await gistConnect({ accountId: nextId });
+    }
+  }
+
+  function handleGistAutoChange(event) {
+    state.prefs.gistAuto = Boolean(event.target.checked);
+    persistPrefs();
+    renderSyncStatus();
+    if (state.prefs.gistAuto && activeMode() !== "gist") {
+      maybeAutoGist();
+    }
+  }
+
+  /* ---------------------------------------------------------
      Settings — data / about
      --------------------------------------------------------- */
   function exportData() {
@@ -1473,6 +2145,12 @@ query($first: Int!, $cursor: String) {
         addedAt: a.addedAt,
       })),
       notes: state.notes,
+      sync: {
+        mode: state.sheet.mode,
+        sheetUrl: state.sheet.url,
+        gistId: state.sheet.gistId,
+        gistUrl: state.sheet.gistUrl,
+      },
       sheetUrl: state.sheet.url,
       prefs: state.prefs,
     };
@@ -1528,7 +2206,7 @@ query($first: Int!, $cursor: String) {
   }
 
   function resetLocal() {
-    if (!confirm("이 브라우저의 RepoHub 데이터(계정·토큰·메모·시트 연결)를 모두 지울까요?\nGoogle 시트의 내용은 지워지지 않습니다.")) {
+    if (!confirm("이 브라우저의 RepoHub 데이터(계정·토큰·메모·동기화 연결)를 모두 지울까요?\nGitHub Gist와 Google 시트의 내용은 지워지지 않습니다.")) {
       return;
     }
     Object.values(LS).forEach((key) => localStorage.removeItem(key));
@@ -1590,8 +2268,9 @@ query($first: Int!, $cursor: String) {
      Settings tabs / dialog
      --------------------------------------------------------- */
   function openSettings(tab = "accounts") {
+    if (tab === "sheet") state.syncView = state.sheet.mode === "sheets" ? "sheets" : "gist";
     renderAccountList();
-    renderSheetPanel();
+    renderSyncPanel();
     renderThemeButtons();
     selectTab(tab);
     const dialog = $("#settings-dialog");
@@ -1758,6 +2437,27 @@ query($first: Int!, $cursor: String) {
     $("#sheet-disconnect").addEventListener("click", handleSheetDisconnect);
     $("#btn-sync-now").addEventListener("click", syncNow);
 
+    // 동기화 모드 · Gist
+    $$("[data-sync-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.syncView = btn.dataset.syncMode;
+        renderSyncView();
+      });
+    });
+    $("#gist-account").addEventListener("change", handleGistAccountChange);
+    $("#gist-auto").addEventListener("change", handleGistAutoChange);
+    $("#gist-connect").addEventListener("click", handleGistConnect);
+    $("#gist-sync-now").addEventListener("click", handleGistSyncNow);
+    $("#gist-disconnect").addEventListener("click", handleGistDisconnect);
+    $("#btn-quick-gist").addEventListener("click", async () => {
+      state.prefs.gistAuto = true;
+      state.sheet.error = "";
+      persistPrefs();
+      state.syncView = "gist";
+      renderSyncStatus();
+      await maybeAutoGist();
+    });
+
     // 데이터
     $("#btn-export").addEventListener("click", exportData);
     $("#import-file").addEventListener("change", (e) => {
@@ -1778,7 +2478,8 @@ query($first: Int!, $cursor: String) {
 
     // 온라인 복귀 시 밀린 메모 전송
     window.addEventListener("online", () => {
-      if (state.sheet.url) pushDirty({ quiet: true });
+      if (activeMode() === "sheets") pushDirty({ quiet: true });
+      else if (activeMode() === "gist") gistSync({ quiet: true });
       renderSyncStatus();
     });
 
@@ -1802,11 +2503,16 @@ query($first: Int!, $cursor: String) {
 
     if (state.accounts.length) {
       // 캐시를 먼저 그리고 네트워크 갱신
-      if (state.sheet.url) {
+      if (activeMode() === "sheets") {
         await pullFromSheet({ quiet: true });
+      } else if (activeMode() === "gist") {
+        await gistSync({ quiet: true });
+      } else {
+        // 토큰만 있으면 비공개 Gist를 자동으로 찾거나 만들어 동기화한다.
+        maybeAutoGist();
       }
       refreshAll();
-      if (state.sheet.url) pushDirty({ quiet: true });
+      if (activeMode() === "sheets") pushDirty({ quiet: true });
     } else {
       state.loading = false;
       render();
@@ -1820,11 +2526,17 @@ query($first: Int!, $cursor: String) {
         });
       });
     }
-    // 주기적 시트 재확인 (다른 기기에서 바꾼 내용)
+    // 주기적 재확인 (다른 기기에서 바꾼 내용)
     setInterval(() => {
-      if (state.sheet.url && !document.hidden && !state.syncing) {
+      if (document.hidden || state.syncing) return;
+      const mode = activeMode();
+      if (mode === "sheets") {
         pullFromSheet({ quiet: true });
         pushDirty({ quiet: true });
+      } else if (mode === "gist") {
+        gistSync({ quiet: true });
+      } else if (!state.sheet.error) {
+        maybeAutoGist();
       }
     }, 120000);
   }
